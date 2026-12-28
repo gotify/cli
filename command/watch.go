@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -31,6 +32,23 @@ func Watch() cli.Command {
 		},
 		Action: doWatch,
 	}
+}
+
+func runWatchCommand(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	// Descendants of a killed shell may still hold the output pipe open.
+	cmd.WaitDelay = time.Second
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return string(output), errors.New("command timed out")
+		}
+		return string(output), fmt.Errorf("command failed to invoke: %v", err)
+	}
+	return string(output), nil
 }
 
 func doWatch(ctx *cli.Context) {
@@ -80,39 +98,12 @@ func doWatch(ctx *cli.Context) {
 
 	watchInterval := time.Duration(interval*1000) * time.Millisecond
 
-	evalCmdOutput := func() (string, error) {
-		cmd := exec.Command(execCmd, cmdArgs...)
-		timeOut := time.After(watchInterval)
-		outputBuf := bytes.NewBuffer([]byte{})
-		cmd.Stdout = outputBuf
-		cmd.Stderr = outputBuf
-		err := cmd.Start()
-		if err != nil {
-			return "", fmt.Errorf("command failed to invoke: %v", err)
-		}
-		done := make(chan error)
-		go func() {
-			err := cmd.Wait()
-			if err != nil {
-				done <- fmt.Errorf("command failed to invoke: %v", err)
-			}
-			done <- nil
-		}()
-		select {
-		case err := <-done:
-			return outputBuf.String(), err
-		case <-timeOut:
-			cmd.Process.Kill()
-			return outputBuf.String(), errors.New("command timed out")
-		}
-	}
-
-	lastOutput, err := evalCmdOutput()
+	lastOutput, err := runWatchCommand(watchInterval, execCmd, cmdArgs...)
 	if err != nil {
 		utils.Exit1With("first run failed", err)
 	}
 	for range time.NewTicker(watchInterval).C {
-		output, err := evalCmdOutput()
+		output, err := runWatchCommand(watchInterval, execCmd, cmdArgs...)
 		if err != nil {
 			output += fmt.Sprintf("\n!== <%v> ==!", err)
 		}
